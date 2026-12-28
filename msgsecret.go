@@ -442,6 +442,25 @@ func (cli *Client) BuildPollCreation(name string, optionNames []string, selectab
 	}
 }
 
+// GetPollCreation returns the poll or quiz in a message, whichever version of the poll field carries it,
+// or nil if the message doesn't create a poll.
+//
+// For a quiz, GetPollType returns waE2E.PollType_QUIZ and GetCorrectAnswer returns the right option.
+func GetPollCreation(msg *waE2E.Message) *waE2E.PollCreationMessage {
+	switch {
+	case msg.GetPollCreationMessage() != nil:
+		return msg.PollCreationMessage
+	case msg.GetPollCreationMessageV2() != nil:
+		return msg.PollCreationMessageV2
+	case msg.GetPollCreationMessageV3() != nil:
+		return msg.PollCreationMessageV3
+	case msg.GetPollCreationMessageV5() != nil:
+		return msg.PollCreationMessageV5
+	default:
+		return msg.GetPollCreationMessageV6()
+	}
+}
+
 // EncryptPollVote encrypts a poll vote message. This is a slightly lower-level function, using BuildPollVote is recommended.
 func (cli *Client) EncryptPollVote(ctx context.Context, pollInfo *types.MessageInfo, vote *waE2E.PollVoteMessage) (*waE2E.PollUpdateMessage, error) {
 	plaintext, err := proto.Marshal(vote)
@@ -463,6 +482,108 @@ func (cli *Client) EncryptPollVote(ctx context.Context, pollInfo *types.MessageI
 			EncIV:      iv,
 		},
 		SenderTimestampMS: new(time.Now().UnixMilli()),
+	}, nil
+}
+
+const (
+	// maxPollAddOptionOutgoingLength matches WAWebPollsGatingUtils.js:13.
+	maxPollAddOptionOutgoingLength = 255
+	// maxPollAddOptionIncomingLength matches WAWebPollsGatingUtils.js:15.
+	maxPollAddOptionIncomingLength = 2500
+)
+
+// DecryptPollAddOption decrypts a SecretEncryptedMessage with type POLL_ADD_OPTION
+// and validates its inner PollAddOptionMessage against the target poll key
+// (WAWebPollsParsePollAddOptionEncryptedMessageProto.js:13-35,
+// WAWebPollAddOptionDecryptedMsgDataConversion.js:13-38).
+func (cli *Client) DecryptPollAddOption(ctx context.Context, evt *events.Message) (*waE2E.PollAddOptionMessage, error) {
+	if evt == nil || evt.Message == nil {
+		return nil, ErrNotPollAddOptionMessage
+	}
+	enc := evt.Message.GetSecretEncryptedMessage()
+	if enc == nil || enc.GetSecretEncType() != waE2E.SecretEncryptedMessage_POLL_ADD_OPTION {
+		return nil, ErrNotPollAddOptionMessage
+	}
+	if enc.GetTargetMessageKey().GetID() == "" {
+		return nil, fmt.Errorf("poll add-option message is missing targetMessageKey")
+	}
+	if len(enc.GetEncIV()) != 12 {
+		return nil, fmt.Errorf("poll add-option encIV has length %d, want 12", len(enc.GetEncIV()))
+	}
+	if len(enc.GetEncPayload()) == 0 {
+		return nil, fmt.Errorf("poll add-option message is missing encPayload")
+	}
+	msg, err := cli.DecryptSecretEncryptedMessage(ctx, evt)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decrypt poll add-option: %w", err)
+	}
+	addOpt := msg.GetPollAddOptionMessage()
+	if addOpt == nil {
+		return nil, fmt.Errorf("decrypted poll add-option payload is missing pollAddOptionMessage")
+	}
+	if addOpt.GetPollCreationMessageKey().GetID() != enc.GetTargetMessageKey().GetID() {
+		return nil, fmt.Errorf("poll add-option pollCreationMessageKey ID %q does not match targetMessageKey ID %q",
+			addOpt.GetPollCreationMessageKey().GetID(), enc.GetTargetMessageKey().GetID())
+	}
+	optName := addOpt.GetAddOption().GetOptionName()
+	if optName == "" || len([]rune(optName)) > maxPollAddOptionIncomingLength {
+		return nil, fmt.Errorf("invalid poll add-option name")
+	}
+	return addOpt, nil
+}
+
+// BuildPollAddOption builds an encrypted poll add-option message for pollInfo.
+// Send the returned message with Client.SendMessage.
+func (cli *Client) BuildPollAddOption(ctx context.Context, pollInfo *types.MessageInfo, optionName string) (*waE2E.Message, error) {
+	if optionName == "" || len([]rune(optionName)) > maxPollAddOptionOutgoingLength {
+		return nil, fmt.Errorf("poll add-option name must be 1 to %d characters", maxPollAddOptionOutgoingLength)
+	}
+	return cli.EncryptPollAddOption(ctx, pollInfo, &waE2E.PollAddOptionMessage{
+		AddOption: &waE2E.PollCreationMessage_Option{
+			OptionName: new(optionName),
+		},
+	})
+}
+
+// EncryptPollAddOption encrypts a PollAddOptionMessage into a SecretEncryptedMessage
+// with type POLL_ADD_OPTION and a POLL_ADD_OPTION MessageAssociation
+// (WAWebAddonEncryption.js:201-205, WAWebPollsParsePollAddOptionEncryptedMessageProto.js:13-35).
+func (cli *Client) EncryptPollAddOption(ctx context.Context, pollInfo *types.MessageInfo, addOption *waE2E.PollAddOptionMessage) (*waE2E.Message, error) {
+	if pollInfo == nil {
+		return nil, fmt.Errorf("poll message info is nil")
+	}
+	if addOption == nil || addOption.GetAddOption().GetOptionName() == "" {
+		return nil, fmt.Errorf("poll add-option requires a non-empty option name")
+	}
+	cloned := proto.Clone(addOption).(*waE2E.PollAddOptionMessage)
+	if cloned.PollCreationMessageKey == nil {
+		cloned.PollCreationMessageKey = getKeyFromInfo(pollInfo)
+	}
+	plaintext, err := proto.Marshal(&waE2E.Message{PollAddOptionMessage: cloned})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal poll add-option protobuf: %w", err)
+	}
+	ownID := cli.getOwnLID()
+	if pollInfo.Sender.Server == types.DefaultUserServer {
+		ownID = cli.getOwnID()
+	}
+	ciphertext, iv, err := cli.encryptMsgSecret(ctx, ownID, pollInfo.Chat, pollInfo.Sender, pollInfo.ID, EncSecretPollAddOption, plaintext)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encrypt poll add-option: %w", err)
+	}
+	return &waE2E.Message{
+		SecretEncryptedMessage: &waE2E.SecretEncryptedMessage{
+			TargetMessageKey: getKeyFromInfo(pollInfo),
+			EncPayload:       ciphertext,
+			EncIV:            iv,
+			SecretEncType:    waE2E.SecretEncryptedMessage_POLL_ADD_OPTION.Enum(),
+		},
+		MessageContextInfo: &waE2E.MessageContextInfo{
+			MessageAssociation: &waE2E.MessageAssociation{
+				AssociationType:  waE2E.MessageAssociation_POLL_ADD_OPTION.Enum(),
+				ParentMessageKey: getKeyFromInfo(pollInfo),
+			},
+		},
 	}, nil
 }
 

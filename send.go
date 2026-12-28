@@ -936,7 +936,11 @@ func getTypeFromMessage(msg *waE2E.Message) string {
 		return "reaction"
 	case msg.EventMessage != nil, msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT:
 		return "event"
-	case msg.PollCreationMessage != nil, msg.PollUpdateMessage != nil:
+	case msg.PollCreationMessage != nil, msg.PollCreationMessageV2 != nil, msg.PollCreationMessageV3 != nil,
+		msg.PollCreationMessageV5 != nil, msg.PollCreationMessageV6 != nil, msg.PollUpdateMessage != nil,
+		msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_POLL_EDIT,
+		msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_POLL_ADD_OPTION:
+		// WAWebE2EProtoUtils types every poll creation version as a poll stanza
 		return "poll"
 	case getMediaTypeFromMessage(msg) != "":
 		return "media"
@@ -1106,6 +1110,21 @@ func (cli *Client) preparePeerMessageNode(
 	}, nil
 }
 
+// getPollTypeFromMessage returns the polltype of <meta>, or an empty string for
+// added options, which have none (WAWebSendMsgMetaNode).
+func getPollTypeFromMessage(msg *waE2E.Message) string {
+	switch {
+	case msg.PollUpdateMessage != nil:
+		return "vote"
+	case msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_POLL_EDIT:
+		return "edit"
+	case msg.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_POLL_ADD_OPTION:
+		return ""
+	default:
+		return "creation"
+	}
+}
+
 func (cli *Client) getMessageContent(
 	baseNode waBinary.Node,
 	message *waE2E.Message,
@@ -1119,16 +1138,14 @@ func (cli *Client) getMessageContent(
 	}
 	switch msgAttrs["type"] {
 	case "poll":
-		pollType := "creation"
-		if message.PollUpdateMessage != nil {
-			pollType = "vote"
+		if pollType := getPollTypeFromMessage(message); pollType != "" {
+			content = append(content, waBinary.Node{
+				Tag: "meta",
+				Attrs: waBinary.Attrs{
+					"polltype": pollType,
+				},
+			})
 		}
-		content = append(content, waBinary.Node{
-			Tag: "meta",
-			Attrs: waBinary.Attrs{
-				"polltype": pollType,
-			},
-		})
 	case "event":
 		eventType := "creation"
 		if message.GetSecretEncryptedMessage().GetSecretEncType() == waE2E.SecretEncryptedMessage_EVENT_EDIT {
